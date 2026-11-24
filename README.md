@@ -1,3 +1,12 @@
+# as-mtproto-engine
+
+Ansible Messenger — компонент протокола MTProto.
+
+> [!NOTE]
+> **Происхождение кода.** Форк [TelegramMessenger/mtproto-engine](https://github.com/TelegramMessenger/mtproto-engine), который сопровождает проект Ansible Messenger. Сведения об авторах и лицензиях приведены в исходной документации.
+
+## Документация исходного проекта
+
 # MTProto engine (Rust)
 
 A from-scratch MTProto 2.0 client engine for Telegram iOS and macOS, built to replace MtProtoKit
