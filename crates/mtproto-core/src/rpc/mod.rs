@@ -11,6 +11,7 @@ pub use wrap::{
 use crate::crypto::SecureRandom;
 use crate::msg_id::msg_id_time;
 use crate::session::{
+    LeadGateOpen,
     BindRequest, CancelOutcome, DestroyAuthKeyOutcome, HttpWait, Now, PROTOCOL_ERROR_PREFIX, QueryId, QueryOptions,
     RESPONSE_UNPACK_FAILED, ServerSalt, Session, SessionError, SessionEvent, Transmit,
 };
@@ -59,6 +60,8 @@ pub struct RequestFlags {
     pub expected_response_size: u32,
     pub without_updates: bool,
     pub delegate_retry_decisions: bool,
+    /// The launch lead (launch sync time, Part 3): on a session awaiting one, nothing else goes until its round ends.
+    pub lead: bool,
 }
 
 impl Default for RequestFlags {
@@ -73,6 +76,7 @@ impl Default for RequestFlags {
             expected_response_size: 0,
             without_updates: false,
             delegate_retry_decisions: false,
+            lead: false,
         }
     }
 }
@@ -139,7 +143,13 @@ pub enum RpcEvent {
         id: RequestId,
         kind: VerificationKind,
     },
-    UpdatesReset,
+    /// Updates may have been lost: the host fetches the difference. For a session change (the server's
+    /// `new_session_created`, or a new client session) `pending` names every request still held: each will be answered
+    /// from the new session (the new session accepted it, it is sent again, or it has not gone out yet); a request whose
+    /// answer was received is no longer held. `None` for `updatesTooLong` and lost updates.
+    UpdatesReset {
+        pending: Option<Vec<RequestId>>,
+    },
     Update {
         body: Vec<u8>,
     },
@@ -489,6 +499,9 @@ impl RpcClient {
         }
         let seq = self.next_seq;
         self.next_seq += 1;
+        if request.flags.lead {
+            self.session.mark_lead(id.into());
+        }
         self.requests.insert(id, RequestState::new(request, seq, now));
         self.order.insert(seq, id);
         self.parked.insert(seq, id);
@@ -521,6 +534,9 @@ impl RpcClient {
         self.next_seq += 1;
         state.in_session = false;
         state.init_generation = None;
+        if state.request.flags.lead {
+            self.session.mark_lead(id.into());
+        }
         self.order.insert(state.seq, id);
         self.parked.insert(state.seq, id);
         self.requests.insert(id, state);
@@ -535,6 +551,11 @@ impl RpcClient {
             self.requeue(id, decision.delay, now);
             self.dispatch_ready(now);
         } else if let Some(state) = self.finish(id) {
+            // The lead's round ended at the error answer, but a client that adopted it from a retired one marked it
+            // again (nothing in the client that saw the error).
+            if state.request.flags.lead {
+                self.session.end_lead_round(id.into(), LeadGateOpen::Answered, now);
+            }
             self.events.push_back(RpcEvent::Failed {
                 id,
                 code: decision.code,
@@ -549,6 +570,9 @@ impl RpcClient {
         let Some(state) = self.remove_request(id) else {
             return false;
         };
+        if state.request.flags.lead {
+            self.session.end_lead_round(id.into(), LeadGateOpen::Cancelled, now);
+        }
         if state.in_session
             && let CancelOutcome::RemovedInFlight { msg_id } = self.session.cancel(id.into())
         {
@@ -604,6 +628,9 @@ impl RpcClient {
 
     pub fn fail_request(&mut self, id: RequestId, code: i32, message: &str, now: Now) {
         if let Some(state) = self.remove_request(id) {
+            if state.request.flags.lead {
+                self.session.end_lead_round(id.into(), LeadGateOpen::Cancelled, now);
+            }
             if state.in_session {
                 self.session.cancel(id.into());
             }
@@ -703,7 +730,13 @@ impl RpcClient {
                 .is_some_and(|length| length <= wrap::MAX_WRAPPER_BYTES)
             });
             if !fits {
+                let lead = self.requests.get(&id).is_some_and(|state| state.request.flags.lead);
                 self.surface(id, 400, REQUEST_INVALID_SIZE.to_string(), now.unix, now);
+                // Failed before it ever went out: no answer will end a lead's round, and no LEAD_TIMEOUT runs for a
+                // lead never sent. Withdrawn, as the host's cancel withdraws it.
+                if lead {
+                    self.session.end_lead_round(id.into(), LeadGateOpen::Cancelled, now);
+                }
                 continue;
             }
             let environment = anonymous.as_ref().or(self.environment.as_ref());
@@ -766,6 +799,16 @@ impl RpcClient {
         }
         assert_eq!(parked, self.parked.len(), "parked holds only live requests");
         assert_eq!(timeout_timer, self.timeout_timer_in_session, "timeout timer count");
+        // Only this client ends a lead's round: one it no longer holds would keep the launch gate closed with no
+        // deadline. Handing over, it puts nothing into the session and the gate admits nothing more.
+        if !self.handover {
+            for lead in self.session.leads_waited_for() {
+                assert!(
+                    self.requests.contains_key(&RequestId::from(lead)),
+                    "a lead the gate waits for is a live request"
+                );
+            }
+        }
     }
 
     #[cfg(not(debug_assertions))]
@@ -797,9 +840,15 @@ impl RpcClient {
                 self.session.finish_bind(id, false, now);
                 self.events.push_back(RpcEvent::TemporaryKeyBindFailed { code, message });
             }
-            SessionEvent::Result { id, body, response_msg_id, req_msg_id, chained_to, .. } => {
+            SessionEvent::Result { id, body, response_msg_id, req_msg_id, chained_to, invalidated, .. } => {
                 let id = RequestId::from(id);
+                if invalidated {
+                    self.unlist_from_session_reset(id);
+                }
                 if let Some(state) = self.finish(id) {
+                    if state.request.flags.lead {
+                        self.session.end_lead_round(id.into(), LeadGateOpen::Answered, now);
+                    }
                     if state.init_generation == Some(self.init_generation)
                         && let Some(environment) = &self.environment
                         && self.stored_init_hash.as_deref() != Some(environment.init_hash.as_str())
@@ -834,14 +883,17 @@ impl RpcClient {
                 if self.role == SessionRole::Cdn => {}
             SessionEvent::Update { body, .. } => {
                 if is_updates_too_long(&body) {
-                    self.events.push_back(RpcEvent::UpdatesReset);
+                    self.events.push_back(RpcEvent::UpdatesReset { pending: None });
                 }
                 self.events.push_back(RpcEvent::Update { body });
             }
-            SessionEvent::ServerSessionReset { .. }
-            | SessionEvent::LocalSessionReset { .. }
-            | SessionEvent::UpdatesLost => {
-                self.events.push_back(RpcEvent::UpdatesReset);
+            SessionEvent::ServerSessionReset { .. } | SessionEvent::LocalSessionReset { .. } => {
+                let mut pending: Vec<RequestId> = self.requests.keys().copied().collect();
+                pending.sort_unstable();
+                self.events.push_back(RpcEvent::UpdatesReset { pending: Some(pending) });
+            }
+            SessionEvent::UpdatesLost => {
+                self.events.push_back(RpcEvent::UpdatesReset { pending: None });
             }
             SessionEvent::TimeDifferenceUpdated { difference, .. } => {
                 self.events.push_back(RpcEvent::TimeDifferenceUpdated { difference });
@@ -858,9 +910,20 @@ impl RpcClient {
         }
     }
 
+    /// An error answer: a lead's round ends unless the RPC layer sends it again at once (`handle_error_resends`).
     fn handle_error(&mut self, id: RequestId, code: i32, message: String, response_time: f64, now: Now) {
+        let lead = self.requests.get(&id).is_some_and(|state| state.request.flags.lead);
+        let resent = self.handle_error_resends(id, code, message, response_time, now);
+        if lead && !resent {
+            self.session.end_lead_round(id.into(), LeadGateOpen::Answered, now);
+        }
+    }
+
+    /// True when the request goes again at once without the host (an expired temporary key's new bind, MSG_WAIT_*
+    /// and CONNECTION_NOT_INITED): the launch gate stays closed through those.
+    fn handle_error_resends(&mut self, id: RequestId, code: i32, message: String, response_time: f64, now: Now) -> bool {
         let Some(state) = self.requests.get(&id) else {
-            return;
+            return false;
         };
         let flags = state.request.flags;
         let dependency = state.request.invoke_after;
@@ -868,16 +931,16 @@ impl RpcClient {
 
         if is_local_terminal_error(&message) {
             self.surface(id, code, message, response_time, now);
-            return;
+            return false;
         }
         if code == 401 && message == "AUTH_KEY_PERM_EMPTY" {
             let rejections = self.requests.get(&id).map_or(0, |state| state.temporary_key_rejections);
             if self.role == SessionRole::Cdn && rejections + 1 >= CDN_TEMPORARY_KEY_REJECTIONS {
                 self.surface(id, code, message, response_time, now);
-                return;
+                return false;
             }
             self.park_for_temporary_key(id, now);
-            return;
+            return true;
         }
         if code == 401 && !message.contains("SESSION_PASSWORD_NEEDED") {
             match self.role {
@@ -892,7 +955,7 @@ impl RpcClient {
                             state.waiting_for_token = true;
                         }
                         self.leave_session(id);
-                        return;
+                        return false;
                     }
                 }
                 _ => {}
@@ -903,7 +966,7 @@ impl RpcClient {
                 state.waiting_for_dependency = dependency;
             }
             self.requeue(id, 0.0, now);
-            return;
+            return true;
         }
         if is_server_error(code) {
             let state = self.requests.get_mut(&id).expect("request exists");
@@ -927,12 +990,12 @@ impl RpcClient {
                     flood_wait_text,
                     server_errors,
                 });
-                return;
+                return false;
             }
             if flags.retry_server_errors {
                 let delay = server_error_delay(state.server_errors);
                 self.requeue(id, delay, now);
-                return;
+                return false;
             }
         }
         let is_flood = (code == 420 && !message.contains("FROZEN_METHOD_INVALID"))
@@ -955,14 +1018,14 @@ impl RpcClient {
                     flood_wait_text: Some(message),
                     server_errors,
                 });
-                return;
+                return false;
             }
             if flags.report_flood_wait {
                 self.events.push_back(RpcEvent::FloodWaitReported { id, message: message.clone() });
             }
             if flags.automatic_flood_wait {
                 self.requeue(id, delay, now);
-                return;
+                return false;
             }
         }
         if code == 400 && (message.contains("CONNECTION_NOT_INITED") || message.contains("CONNECTION_LAYER_INVALID")) {
@@ -971,27 +1034,28 @@ impl RpcClient {
             if state.not_inited_retries <= MAX_CONNECTION_NOT_INITED_RETRIES {
                 self.invalidate_initialization();
                 self.requeue(id, 0.0, now);
-                return;
+                return true;
             }
         }
         if code == 403 && self.role != SessionRole::Cdn {
             if let Some(nonce) = message.strip_prefix("APNS_VERIFY_CHECK_") {
                 let kind = VerificationKind::Apns { nonce: nonce.to_string() };
                 self.park_for_verification(id, kind, now);
-                return;
+                return false;
             }
             if let Some(rest) = message.strip_prefix("RECAPTCHA_CHECK_")
                 && let Some((method, site_key)) = rest.split_once("__")
             {
                 let kind = VerificationKind::Recaptcha { method: method.to_string(), site_key: site_key.to_string() };
                 self.park_for_verification(id, kind, now);
-                return;
+                return false;
             }
         }
         if code == 406 && is_main {
             self.events.push_back(RpcEvent::SoftAuthReset { message: message.clone() });
         }
         self.surface(id, code, message, response_time, now);
+        false
     }
 
     fn surface(&mut self, id: RequestId, code: i32, message: String, response_time: f64, now: Now) {
@@ -1033,6 +1097,18 @@ impl RpcClient {
         }
         self.leave_session(id);
         self.events.push_back(RpcEvent::VerificationRequired { id, kind });
+    }
+
+    /// An answer to a send the `new_session_created` earlier in this packet invalidated: it may have been computed before
+    /// the old session was lost, so the reset that packet emitted (still in `events`: the host drains them after the
+    /// packet) no longer lists the request as one the new session answers.
+    fn unlist_from_session_reset(&mut self, id: RequestId) {
+        for event in self.events.iter_mut().rev() {
+            if let RpcEvent::UpdatesReset { pending: Some(pending) } = event {
+                pending.retain(|other| *other != id);
+                return;
+            }
+        }
     }
 
     fn pump_session_events(&mut self, now: Now) {
@@ -1223,3 +1299,6 @@ fn is_updates_too_long(body: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod launch_gate_tests;

@@ -33,6 +33,10 @@ pub const COMPLETED_SENT_AGAIN: u32 = 1 << 0;
 /// none).
 pub const COMPLETED_CHAINED: u32 = 1 << 1;
 
+/// `MTEvent.flags` of `MTEventKindUpdatesReset`: a session change; the payload lists, as little-endian `u64`
+/// request ids, every request still held, each of which the new session will answer.
+pub const UPDATES_RESET_PENDING: u32 = 1 << 0;
+
 /// `MTEvent.flags` of `MTEventKindAuthKeyCreated`: exactly one is set.
 pub const AUTH_KEY_CREATED_TEMPORARY: u32 = 1 << 0;
 pub const AUTH_KEY_CREATED_PERMANENT: u32 = 1 << 1;
@@ -485,7 +489,20 @@ impl Bridge {
                     }
                 }
             }
-            RpcEvent::UpdatesReset => self.emit(session, blank(13), None),
+            RpcEvent::UpdatesReset { pending } => {
+                let mut event = blank(13);
+                match pending {
+                    Some(ids) => {
+                        event.flags = UPDATES_RESET_PENDING;
+                        let mut payload = Vec::with_capacity(ids.len() * 8);
+                        for id in ids {
+                            payload.extend_from_slice(&id.0.to_le_bytes());
+                        }
+                        self.emit(session, event, Some(payload));
+                    }
+                    None => self.emit(session, event, None),
+                }
+            }
             RpcEvent::Update { body } => self.emit(session, blank(14), Some(body)),
             RpcEvent::TimeDifferenceUpdated { difference } => {
                 let mut event = blank(15);
@@ -665,6 +682,7 @@ unsafe fn request(value: &MTRequest) -> RpcRequest {
             timeout_timer: flags & 32 != 0,
             without_updates: flags & 64 != 0,
             delegate_retry_decisions: flags & 128 != 0,
+            lead: flags & 256 != 0,
             expected_response_size: value.expected_response_size,
         },
         invoke_after: (value.invoke_after != 0).then_some(RequestId(value.invoke_after)),
@@ -973,6 +991,14 @@ pub unsafe extern "C" fn mt_session_cancel(pointer: *mut MTEngine, session: u64,
 pub unsafe extern "C" fn mt_session_set_paused(pointer: *mut MTEngine, session: u64, paused: u8) {
     if let Some(engine) = unsafe { engine(pointer) } {
         engine.set_paused(SessionHandle(session), paused != 0);
+    }
+}
+
+/// The launch gate (launch sync time, Part 3): the session awaits a lead (a request flagged `MTRequestFlagLead`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mt_session_await_lead(pointer: *mut MTEngine, session: u64) {
+    if let Some(engine) = unsafe { engine(pointer) } {
+        engine.await_lead(SessionHandle(session));
     }
 }
 

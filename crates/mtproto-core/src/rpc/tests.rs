@@ -649,8 +649,112 @@ fn updates_too_long_and_session_resets_emit_updates_reset() {
     h.send(1, RequestFlags::default());
     let calls = h.flush_calls();
     h.reply(vec![Outgoing::Content(update(0xe317af7e, &[])), Outgoing::Content(new_session_created(calls[0].0, 1, 5))]);
-    let resets = h.events().into_iter().filter(|e| *e == RpcEvent::UpdatesReset).count();
+    let resets = h.events().into_iter().filter(|e| matches!(e, RpcEvent::UpdatesReset { .. })).count();
     assert_eq!(resets, 2);
+}
+
+/// The pending requests each `UpdatesReset` names, in order.
+fn reset_pending(events: &[RpcEvent]) -> Vec<Option<Vec<RequestId>>> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            RpcEvent::UpdatesReset { pending } => Some(pending.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_new_session_reports_every_pending_request() {
+    let mut h = Harness::new(SessionRole::Main, Some("h1"));
+    h.send(1, RequestFlags::default());
+    h.send(2, RequestFlags::default());
+    let calls = h.flush_calls();
+    assert_eq!(calls.len(), 2);
+    h.reply(vec![Outgoing::Content(rpc_result(calls[0].0, &[1, 0, 0, 0]))]);
+    h.events();
+    h.send(3, RequestFlags::default());
+    h.reply(vec![Outgoing::Content(new_session_created(calls[0].0, 1, 5))]);
+    assert_eq!(
+        reset_pending(&h.events()),
+        vec![Some(vec![RequestId(2), RequestId(3)])],
+        "the sent one and the queued one; the answered one is gone"
+    );
+}
+
+#[test]
+fn a_request_below_first_is_reported_for_it_is_resent() {
+    let mut h = Harness::new(SessionRole::Main, Some("h1"));
+    h.send(1, RequestFlags::default());
+    let calls = h.flush_calls();
+    assert_eq!(calls.len(), 1);
+    // A second of msg_id time later: above the call and the container it went out in.
+    h.reply(vec![Outgoing::Content(new_session_created(calls[0].0 + (1 << 32), 1, 5))]);
+    assert_eq!(reset_pending(&h.events()), vec![Some(vec![RequestId(1)])]);
+    let resent = h.flush_calls();
+    assert_eq!(resent.iter().map(|call| call.2).collect::<Vec<_>>(), vec![1], "below the first valid id: sent again");
+}
+
+/// The notice and an answer to a send it invalidated in one packet (the session takes that answer, S16): the answer may
+/// have been computed before the session was lost, so the reset does not list the request.
+#[test]
+fn a_notice_then_an_answer_to_a_send_it_invalidated_unlists_the_request() {
+    let mut h = Harness::new(SessionRole::Main, Some("h1"));
+    h.send(1, RequestFlags::default());
+    let calls = h.flush_calls();
+    assert_eq!(calls.len(), 1);
+    h.reply(vec![
+        Outgoing::Content(new_session_created(calls[0].0 + (1 << 32), 1, 5)),
+        Outgoing::Content(rpc_result(calls[0].0, &[1, 0, 0, 0])),
+    ]);
+    let events = h.events();
+    assert_eq!(reset_pending(&events), vec![Some(vec![])], "{events:?}");
+    assert!(events.iter().any(|event| matches!(event, RpcEvent::Completed { id: RequestId(1), .. })));
+}
+
+/// The notice and an answer to a send the new session accepted, in one packet: the request stays listed.
+#[test]
+fn a_notice_then_an_answer_it_accepts_keeps_the_request_listed() {
+    let mut h = Harness::new(SessionRole::Main, Some("h1"));
+    h.send(1, RequestFlags::default());
+    let calls = h.flush_calls();
+    assert_eq!(calls.len(), 1);
+    h.reply(vec![
+        Outgoing::Content(new_session_created(calls[0].0, 1, 5)),
+        Outgoing::Content(rpc_result(calls[0].0, &[1, 0, 0, 0])),
+    ]);
+    let events = h.events();
+    assert_eq!(reset_pending(&events), vec![Some(vec![RequestId(1)])], "{events:?}");
+    assert!(events.iter().any(|event| matches!(event, RpcEvent::Completed { id: RequestId(1), .. })));
+}
+
+#[test]
+fn a_local_reset_reports_every_pending_request() {
+    let mut h = Harness::new(SessionRole::Main, Some("h1"));
+    h.send(1, RequestFlags::default());
+    assert_eq!(h.flush_calls().len(), 1);
+    h.send(2, RequestFlags::default());
+    h.client.reset_session(h.now, &mut h.rng);
+    assert_eq!(reset_pending(&h.events()), vec![Some(vec![RequestId(1), RequestId(2)])]);
+}
+
+#[test]
+fn updates_lost_and_too_long_report_none() {
+    let mut h = Harness::new(SessionRole::Main, Some("h1"));
+    h.send(1, RequestFlags::default());
+    h.flush_calls();
+    h.reply(vec![Outgoing::Content(update(0xe317af7e, &[]))]);
+    assert_eq!(reset_pending(&h.events()), vec![None], "updatesTooLong names nothing");
+    let old = h.server.next_msg_id(false);
+    for _ in 0..2001 {
+        h.reply(vec![Outgoing::Content(update(0x0101_0101, &[0; 4]))]);
+    }
+    h.events();
+    let fresh = h.server.next_msg_id(false);
+    let body = container(&[(old, 1, update(0x74ae4240, &[0; 4]))]);
+    let packet = h.server.seal(fresh, 0, &body);
+    h.client.handle_packet(&packet, h.now, &mut h.rng).unwrap();
+    assert_eq!(reset_pending(&h.events()), vec![None], "a lost update names nothing");
 }
 
 #[test]
@@ -1031,7 +1135,7 @@ fn lost_updates_ask_the_host_for_a_difference() {
     let packet = h.server.seal(fresh, 0, &body);
     h.client.handle_packet(&packet, h.now, &mut h.rng).unwrap();
     let events = h.events();
-    assert!(events.contains(&RpcEvent::UpdatesReset));
+    assert!(events.iter().any(|e| matches!(e, RpcEvent::UpdatesReset { .. })));
     assert!(!events.iter().any(|e| matches!(e, RpcEvent::Update { .. })));
 }
 
@@ -1053,7 +1157,7 @@ fn cdn_sessions_never_forward_updates() {
     h.reply(vec![Outgoing::Content(update(0x1234_5678, &[0; 8]))]);
     let events = h.events();
     assert!(
-        !events.iter().any(|event| matches!(event, RpcEvent::Update { .. } | RpcEvent::UpdatesReset)),
+        !events.iter().any(|event| matches!(event, RpcEvent::Update { .. } | RpcEvent::UpdatesReset { .. })),
         "{events:?}"
     );
 }

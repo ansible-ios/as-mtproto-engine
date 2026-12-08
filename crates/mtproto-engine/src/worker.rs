@@ -33,6 +33,7 @@ pub enum Command {
     Cancel(SessionHandle, RequestId),
     SetPaused(SessionHandle, bool),
     SetOnline(SessionHandle, bool),
+    AwaitLead(SessionHandle),
     SetAuthKey(SessionHandle, Option<AuthKeyMaterial>),
     SetAddresses(SessionHandle, Vec<DcAddress>),
     SetObfuscationDcId(SessionHandle, i16),
@@ -52,7 +53,7 @@ pub enum Command {
     SetTimeDifference(SessionHandle, f64),
     DestroyAuthKey(SessionHandle),
     Drain(SessionHandle, f64),
-    SetNetworkAvailable(bool),
+    SetNetworkAvailable { available: bool, report: u64 },
     ResetConnections,
     Resolved { host: String, port: u16, addresses: Vec<std::net::SocketAddr> },
     Shutdown,
@@ -107,6 +108,8 @@ pub struct Worker {
     rng: OsRandom,
     scratch: Vec<u8>,
     network_available: bool,
+    network_report: u64,
+    reports: Arc<crate::network_reports::NetworkReports>,
     last_shrink: f64,
     more_readable: VecDeque<SessionHandle>,
     uploads: Arc<Uploads>,
@@ -138,6 +141,8 @@ impl Worker {
             rng: OsRandom::new(),
             scratch: vec![0u8; 256 * 1024],
             network_available: true,
+            network_report: 0,
+            reports: Arc::default(),
             last_shrink: clock::monotonic_seconds(),
             more_readable: VecDeque::new(),
             uploads: Arc::default(),
@@ -161,6 +166,12 @@ impl Worker {
     /// Lets the sessions learn from the other workers' sessions which transports get through.
     pub fn sharing_route_hints(mut self, hints: Arc<crate::route_hints::RouteHints>) -> Self {
         self.hints = hints;
+        self
+    }
+
+    /// Lets the workers tell each other that the host's word on the network proved wrong.
+    pub fn sharing_network_reports(mut self, reports: Arc<crate::network_reports::NetworkReports>) -> Self {
+        self.reports = reports;
         self
     }
 
@@ -219,10 +230,20 @@ impl Worker {
                     self.more_readable.push_back(handle);
                 }
             }
+            // Before the commands: a report among them is newer than what these sessions heard.
+            if !self.network_available && self.sessions.values().any(|session| session.network_available()) {
+                self.reports.disprove(self.network_report);
+            }
             self.wake_pending.store(false, Ordering::SeqCst);
             if !self.drain_commands(now) {
                 self.shutdown(now);
                 return;
+            }
+            if !self.network_available && self.reports.is_disproved(self.network_report) {
+                self.network_available = true;
+                for session in self.sessions.values_mut() {
+                    session.treat_network_as_available();
+                }
             }
             for session in self.sessions.values_mut() {
                 session.drive(
@@ -345,6 +366,11 @@ impl Worker {
                         session.set_paused(paused, now, self.poll.registry());
                     }
                 }
+                Command::AwaitLead(handle) => {
+                    if let Some(session) = self.sessions.get_mut(&handle) {
+                        session.await_lead(now);
+                    }
+                }
                 Command::SetOnline(handle, online) => {
                     if let Some(session) = self.sessions.get_mut(&handle) {
                         session.set_online(online, now);
@@ -447,8 +473,9 @@ impl Worker {
                         session.set_time_difference(difference);
                     }
                 }
-                Command::SetNetworkAvailable(available) => {
+                Command::SetNetworkAvailable { available, report } => {
                     self.network_available = available;
+                    self.network_report = report;
                     for session in self.sessions.values_mut() {
                         session.set_network_available(available, now, self.poll.registry());
                     }

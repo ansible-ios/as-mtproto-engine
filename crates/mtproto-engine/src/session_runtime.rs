@@ -11,7 +11,7 @@ use mtproto_core::rpc::{
     ApiEnvironment, PendingRequest, RequestId, RpcClient, RpcEvent, RpcRequest, SessionRole, Verification,
 };
 use mtproto_core::session::{
-    Now, QueryTrace, SEND_QUEUE_STUCK_AFTER, ServerSalt, Session, SessionConfig, SessionError,
+    LeadGateOpen, LeadGateState, Now, QueryTrace, SEND_QUEUE_STUCK_AFTER, ServerSalt, Session, SessionConfig, SessionError,
 };
 use mtproto_core::tl::mtproto::ReqPqMulti;
 use mtproto_core::tl::{TlWrite, Writer, ids};
@@ -176,6 +176,12 @@ pub struct SessionRuntime {
     reported_key_required: bool,
     network_available: bool,
     last_state: Option<(ConnectionState, Option<String>)>,
+    /// The launch gate (launch sync time, Part 3): when the host told the session to await a lead, kept for a session
+    /// core made later (the key's install, a retired core's successor) until a core's gate opened.
+    lead_awaited_at: Option<Now>,
+    /// When a retired core's lead first went out while its gate was closed: the next core counts `LEAD_TIMEOUT` from
+    /// it, not from its own send of the lead.
+    lead_first_sent: Option<f64>,
     progress: Option<ProgressTracking>,
     frame_watch: Option<FrameWatch>,
     acknowledged_out: u64,
@@ -260,6 +266,8 @@ impl SessionRuntime {
             reported_key_required: false,
             network_available: true,
             last_state: None,
+            lead_awaited_at: None,
+            lead_first_sent: None,
             progress: None,
             frame_watch: None,
             acknowledged_out: 0,
@@ -369,38 +377,55 @@ impl SessionRuntime {
                 }
             }
             None => {
-                self.rpc_generation += 1;
-                self.key_rejections = 0;
-                let mut session = Session::new(
-                    self.session_config(),
-                    material.key,
-                    &material.salts,
-                    self.setup.time_difference,
-                    now,
-                    rng,
-                );
-                session.set_online(self.setup.online, now);
-                let mut rpc = RpcClient::new(session, self.setup.role, self.setup.environment.clone(), init_hash);
-                if !self.auth_token_ready {
-                    rpc.set_auth_token_ready(false, now);
-                }
-                if let Some(http) = &mut self.http {
-                    rpc.session_mut().set_http(true);
-                    http.forget_opened();
-                }
-                if self.auto.on_websocket {
-                    rpc.session_mut().set_keepalive_cap(Some(websocket::WEBSOCKET_KEEPALIVE));
-                }
-                if self.connection.as_ref().is_some_and(Connection::is_established) && self.handshake.is_none() {
-                    rpc.connection_opened(now);
-                }
-                for pending in self.queued.drain(..) {
-                    rpc.adopt(pending, now);
-                }
-                self.rpc = Some(rpc);
+                let connected =
+                    self.connection.as_ref().is_some_and(Connection::is_established) && self.handshake.is_none();
+                self.create_rpc(material.key, &material.salts, init_hash, connected, now, rng);
             }
         }
         self.reported_key_required = false;
+    }
+
+    /// A new session core under `key`: `connected` when the link is already up (a key made over it), so the core
+    /// starts with its connection open; the requests queued meanwhile are adopted.
+    fn create_rpc(
+        &mut self,
+        key: mtproto_core::auth_key::AuthKey,
+        salts: &[ServerSalt],
+        init_hash: Option<String>,
+        connected: bool,
+        now: Now,
+        rng: &mut OsRandom,
+    ) {
+        self.rpc_generation += 1;
+        self.key_rejections = 0;
+        let mut session = Session::new(self.session_config(), key, salts, self.setup.time_difference, now, rng);
+        session.set_online(self.setup.online, now);
+        if let Some(at) = self.lead_awaited_at {
+            session.await_lead(at);
+            if let Some(sent) = self.lead_first_sent {
+                session.inherit_lead_first_sent(sent);
+            }
+        }
+        let mut rpc = RpcClient::new(session, self.setup.role, self.setup.environment.clone(), init_hash);
+        if !self.auth_token_ready {
+            rpc.set_auth_token_ready(false, now);
+        }
+        if let Some(http) = &mut self.http {
+            rpc.session_mut().set_http(true);
+            http.forget_opened();
+        }
+        if self.auto.on_websocket {
+            rpc.session_mut().set_keepalive_cap(Some(websocket::WEBSOCKET_KEEPALIVE));
+        }
+        // Adopted before the connection opens on the core: a launch lead queued meanwhile is marked before the gate
+        // checks LEAD_WAIT, which may have passed while the key was being made.
+        for pending in self.queued.drain(..) {
+            rpc.adopt(pending, now);
+        }
+        if connected {
+            rpc.connection_opened(now);
+        }
+        self.rpc = Some(rpc);
     }
 
     pub fn has_work(&self) -> bool {
@@ -421,6 +446,12 @@ impl SessionRuntime {
         let Some(mut rpc) = self.rpc.take() else {
             return;
         };
+        if rpc.session().lead_gate() == LeadGateState::Closed {
+            self.lead_first_sent = rpc.session().lead_first_sent();
+        } else {
+            self.lead_awaited_at = None;
+            self.lead_first_sent = None;
+        }
         self.undelivered.extend(rpc.drain_events().into_iter().filter(|event| {
             !matches!(
                 event,
@@ -531,6 +562,24 @@ impl SessionRuntime {
             self.handshake_failures = 0;
             if let Some(http) = &mut self.http {
                 http.forget_backoff();
+            }
+        }
+    }
+
+    /// The session core awaits a launch lead from now (`Session::await_lead`); one made later awaits it too, until a
+    /// core's gate opened. Once only: a gate that opened is not closed again.
+    pub fn await_lead(&mut self, now: Now) {
+        match &mut self.rpc {
+            Some(rpc) => {
+                if rpc.session().lead_gate() == LeadGateState::Unused {
+                    rpc.session_mut().await_lead(now);
+                    self.lead_awaited_at = Some(now);
+                }
+            }
+            None => {
+                if self.lead_awaited_at.is_none() {
+                    self.lead_awaited_at = Some(now);
+                }
             }
         }
     }
@@ -870,6 +919,16 @@ impl SessionRuntime {
             .and_then(|rpc| rpc.session().smoothed_rtt())
             .map_or(RACE_SILENT_AFTER, |rtt| (rtt * 3.0 + 0.3).max(1.0));
         silent_after.max(self.others_upload_queue)
+    }
+
+    pub fn network_available(&self) -> bool {
+        self.network_available
+    }
+
+    /// Another session heard a server after the host called the network unavailable: this one stops
+    /// waiting for its probe, as it does when it hears a server itself.
+    pub fn treat_network_as_available(&mut self) {
+        self.network_available = true;
     }
 
     pub fn set_network_available(&mut self, available: bool, now: Now, registry: &Registry) {
@@ -2189,6 +2248,17 @@ impl SessionRuntime {
                 QueryTrace::Answered { id, msg_id, response_msg_id, error: None } => {
                     format!("#{} msg_id={msg_id:#x} -> result (answer {response_msg_id:#x})", id.0)
                 }
+                QueryTrace::LeadGateOpened { how, after } => {
+                    let how = match how {
+                        LeadGateOpen::Answered => "answered",
+                        LeadGateOpen::Cancelled => "cancelled",
+                        LeadGateOpen::Timeout => "timeout",
+                        LeadGateOpen::NoLead => "no lead",
+                    };
+                    format!("launch gate opened: {how} after {after:.3} s")
+                }
+                QueryTrace::SaltCorrected { bad_msg_id } => format!("salt corrected for {bad_msg_id:#x}"),
+                QueryTrace::TimeCorrected { bad_msg_id, code } => format!("time corrected ({code}) for {bad_msg_id:#x}"),
             };
             self.log(callbacks, LogLevel::Info, &line);
         }
